@@ -21,7 +21,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -122,16 +124,27 @@ def x264_10bit_ok(ffmpeg: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def default_tool_paths() -> Tuple[str, str]:
-    """定位 ffmpeg/ffprobe:PATH -> 常见安装位置。"""
+    """定位 ffmpeg/ffprobe:PATH -> 常见安装位置(含多版本目录自动扫描)。"""
     ffmpeg = shutil.which("ffmpeg") or ""
     ffprobe = shutil.which("ffprobe") or ""
     if ffmpeg and ffprobe:
         return ffmpeg, ffprobe
     candidates = [
-        r"D:\4environment\ffmpeg-new\ffmpeg-master-latest-win64-gpl-shared\bin",
         r"C:\ffmpeg\bin",
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "ffmpeg", "bin"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Links"),
+        r"C:\ProgramData\chocolatey\bin",
     ]
+    # 多版本父目录(如 D:\4environment\ffmpeg-new\ffmpeg-7.1-full_build\bin):按名称倒序取第一个有效的
+    for root in (r"D:\4environment\ffmpeg-new", r"D:\4environment\ffmpeg"):
+        if os.path.isdir(root):
+            try:
+                subs = sorted((s for s in os.listdir(root) if os.path.isdir(os.path.join(root, s))), reverse=True)
+            except OSError:
+                subs = []
+            for sub in subs:
+                candidates.append(os.path.join(root, sub, "bin"))
+                candidates.append(os.path.join(root, sub))
     for d in candidates:
         f1, f2 = os.path.join(d, "ffmpeg.exe"), os.path.join(d, "ffprobe.exe")
         if os.path.isfile(f1) and os.path.isfile(f2):
@@ -277,7 +290,21 @@ def parse_srt(text: str) -> List[Tuple[str, str, str]]:
     return events
 
 
-def srt_to_ass(srt_path: str, ass_path: str, style: SubStyle) -> int:
+def _ass_to_cs(t: str) -> int:
+    """ASS 时间 "h:mm:ss.cc" -> 厘秒。"""
+    h, m, rest = t.split(":")
+    s, cs = rest.split(".")
+    return (int(h) * 3600 + int(m) * 60 + int(s)) * 100 + int(cs)
+
+
+def _cs_to_ass(cs: int) -> str:
+    cs = max(0, int(cs))
+    return "%d:%02d:%02d.%02d" % (cs // 360000, (cs // 6000) % 60, (cs // 100) % 60, cs % 100)
+
+
+def srt_to_ass(srt_path: str, ass_path: str, style: SubStyle,
+               offset_sec: float = 0.0, max_sec: Optional[float] = None) -> int:
+    """SRT -> ASS。offset_sec/max_sec 用于 Demo 片段:把字幕时间整体前移并裁到片段时长内。"""
     with open(srt_path, "r", encoding="utf-8-sig", errors="replace") as f:
         text = f.read()
     events = parse_srt(text)
@@ -298,22 +325,79 @@ def srt_to_ass(srt_path: str, ass_path: str, style: SubStyle) -> int:
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     ) % (TARGET_W, TARGET_H, style.ass_style_line())
+    off = int(round(offset_sec * 100))
+    lim = int(round(max_sec * 100)) if max_sec else None
+    written = 0
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write(header)
         for start, end, body in events:
-            f.write("Dialogue: 0,%s,%s,Sub,,0,0,0,,%s\n" % (start, end, body))
-    return len(events)
+            s = _ass_to_cs(start) - off
+            e = _ass_to_cs(end) - off
+            if e <= 0:
+                continue
+            if lim is not None:
+                if s >= lim:
+                    continue
+                if e > lim:
+                    e = lim
+            if s < 0:
+                s = 0
+            if e <= s:
+                continue
+            f.write("Dialogue: 0,%s,%s,Sub,,0,0,0,,%s\n" % (_cs_to_ass(s), _cs_to_ass(e), body))
+            written += 1
+    return written
+
+
+def _cs_to_srt(cs: int) -> str:
+    cs = max(0, int(cs))
+    h, rem = divmod(cs, 360000)
+    m, rem = divmod(rem, 6000)
+    s, c = divmod(rem, 100)
+    return "%02d:%02d:%02d,%03d" % (h, m, s, c * 10)
+
+
+def shift_srt(srt_path: str, out_path: str, offset_sec: float = 0.0,
+              max_sec: Optional[float] = None) -> int:
+    """把 SRT 时间整体前移 offset_sec 并裁到 max_sec 内(Demo 片段的软字幕用),写出新文件。"""
+    with open(srt_path, "r", encoding="utf-8-sig", errors="replace") as f:
+        text = f.read()
+    events = parse_srt(text)
+    off = int(round(offset_sec * 100))
+    lim = int(round(max_sec * 100)) if max_sec else None
+    lines: List[str] = []
+    n = 0
+    for start, end, body in events:
+        s = _ass_to_cs(start) - off
+        e = _ass_to_cs(end) - off
+        if e <= 0:
+            continue
+        if lim is not None:
+            if s >= lim:
+                continue
+            if e > lim:
+                e = lim
+        if s < 0:
+            s = 0
+        if e <= s:
+            continue
+        n += 1
+        lines.append("%d\n%s --> %s\n%s\n" % (n, _cs_to_srt(s), _cs_to_srt(e), body.replace("\\N", "\n")))
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return n
 
 
 # ---------------------------------------------------------------------------
 # 滤镜链与编码参数
 # ---------------------------------------------------------------------------
 
-def build_video_filter(ass_name: Optional[str]) -> str:
-    """任意输入 -> 1920x1080 信箱黑边 -> 烧字幕 -> yuv420p
+def build_video_filter(ass_name: Optional[str], fps: str = "") -> str:
+    """任意输入 -> 1920x1080 信箱黑边 -> (可选帧率) -> 烧字幕 -> yuv420p
 
     ass_name 用相对文件名(如 "subs.ass"),配合 ffmpeg 的 cwd=临时目录,
     避开 Windows 绝对路径在滤镜里的冒号转义问题(libass 加载失败时会静默不出字)。
+    fps 为空 = 保持原始帧率;否则按给定帧率(fps=25 / fps=24000/1001)重采样。
     """
     chain = (
         "scale=trunc(iw*max(sar\\,1)/2)*2:trunc(ih/2)*2,setsar=1,"
@@ -321,13 +405,109 @@ def build_video_filter(ass_name: Optional[str]) -> str:
         "scale=trunc(iw/2)*2:trunc(ih/2)*2,"
         "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black"
     ) % (TARGET_W, TARGET_H, TARGET_W, TARGET_H)
+    if fps:
+        chain += ",fps=%s" % fps
     if ass_name:
         chain += ",subtitles=%s" % ass_name
     chain += ",format=yuv420p"
     return chain
 
 
+# ---------------------------------------------------------------------------
+# 视频编码器注册表(界面「扫描可用编码器」与两种模式共用)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class EncoderSpec:
+    """一个可选视频编码器的元数据 + 适配不同编码模式的参数规则。"""
+    id: str                  # 界面/设置里保存的 id
+    name: str                # ffmpeg 的 -c:v 名称
+    label: str               # 界面显示名
+    codec: str               # H.264 / HEVC / AV1
+    vendor: str              # NVIDIA / Intel / AMD / Windows / 软件
+    hw: bool                 # 是否硬件编码
+    desc: str                # 一句话解释(界面下方说明)
+    log_name: str = ""       # 日志/命令预览里的名字
+    qname: str = ""          # 小丸(恒定质量)模式里的名字,空则用 label
+    quality_pix: str = "yuv420p"      # 小丸模式的像素格式
+    probe_args: Tuple[str, ...] = ()  # 试编探测时附加参数
+    tv_ok: bool = True       # 能否用于老电视兼容模式(码率模式)
+
+
+ENCODER_ORDER: List[str] = [
+    "h264_nvenc", "hevc_nvenc", "av1_nvenc",
+    "h264_qsv", "hevc_qsv", "av1_qsv",
+    "h264_amf", "hevc_amf", "av1_amf",
+    "h264_mf",
+    "libx264", "libx264_10bit", "libx265", "libsvtav1",
+]
+
+ENCODERS: Dict[str, EncoderSpec] = {s.id: s for s in [
+    EncoderSpec("h264_nvenc", "h264_nvenc", "NVIDIA NVENC · H.264", "H.264", "NVIDIA", True,
+                "N 卡专用硬件编码:速度极快、几乎不占 CPU;同码率画质略逊于 x264;H.264 兼容性最好,老电视可硬解。",
+                log_name="NVIDIA 硬编 (h264_nvenc)"),
+    EncoderSpec("hevc_nvenc", "hevc_nvenc", "NVIDIA NVENC · HEVC", "HEVC", "NVIDIA", True,
+                "N 卡硬件 HEVC(H.265):同画质体积比 H.264 小约 30%;需要播放设备支持 HEVC(较老的电视/盒子不行)。",
+                log_name="NVIDIA 硬编 (hevc_nvenc)"),
+    EncoderSpec("av1_nvenc", "av1_nvenc", "NVIDIA NVENC · AV1", "AV1", "NVIDIA", True,
+                "RTX 40 系起的 AV1 硬件编码:压缩率最高、同画质体积最小;仅新款播放设备/浏览器能解码。",
+                log_name="NVIDIA 硬编 (av1_nvenc)"),
+    EncoderSpec("h264_qsv", "h264_qsv", "Intel QSV · H.264", "H.264", "Intel", True,
+                "Intel 核显 Quick Sync 硬件编码:有核显就能用,速度快、CPU 占用低;画质中规中矩。",
+                log_name="Intel 硬编 (h264_qsv)"),
+    EncoderSpec("hevc_qsv", "hevc_qsv", "Intel QSV · HEVC", "HEVC", "Intel", True,
+                "Intel 核显硬件 HEVC 编码:体积更小,需要播放端支持 HEVC(通常 7 代酷睿以上核显才有)。",
+                log_name="Intel 硬编 (hevc_qsv)"),
+    EncoderSpec("av1_qsv", "av1_qsv", "Intel QSV · AV1", "AV1", "Intel", True,
+                "Intel 核显(11 代以上 / Arc 独显)AV1 硬件编码:压缩率最高,仅新设备可解码。",
+                log_name="Intel 硬编 (av1_qsv)"),
+    EncoderSpec("h264_amf", "h264_amf", "AMD AMF · H.264", "H.264", "AMD", True,
+                "AMD 显卡硬件编码(需安装完整显卡驱动):速度快、CPU 占用低;画质中等。",
+                log_name="AMD 硬编 (h264_amf)"),
+    EncoderSpec("hevc_amf", "hevc_amf", "AMD AMF · HEVC", "HEVC", "AMD", True,
+                "AMD 显卡硬件 HEVC 编码:体积更小,需要播放端支持 HEVC。",
+                log_name="AMD 硬编 (hevc_amf)"),
+    EncoderSpec("av1_amf", "av1_amf", "AMD AMF · AV1", "AV1", "AMD", True,
+                "AMD RX 7000 系起的 AV1 硬件编码:压缩率最高,仅新设备可解码。",
+                log_name="AMD 硬编 (av1_amf)"),
+    EncoderSpec("h264_mf", "h264_mf", "Windows 媒体基金会 · H.264", "H.264", "Windows", True,
+                "Windows 自带 Media Foundation 编码:走系统/显卡驱动,可用性因机器而异;参数与画质最简陋,一般只作兜底。",
+                log_name="Windows MF 编码 (h264_mf)"),
+    EncoderSpec("libx264", "libx264", "x264 8bit(软件)", "H.264", "软件", False,
+                "经典软件编码:画质与兼容性的标杆,所有设备都能播;速度取决于 CPU 核心数,恒定质量(CRF)模式。",
+                log_name="软件编码 (libx264)", qname="x264 8bit"),
+    EncoderSpec("libx264_10bit", "libx264", "x264 10bit(软件)", "H.264", "软件", False,
+                "10bit 高位深 x264:渐变更平滑、暗部色带更少;多数老电视与盒子解不了 10bit,只适合电脑/新盒子播放。",
+                log_name="软件编码 (libx264 10bit)", qname="x264 10bit",
+                quality_pix="yuv420p10le", probe_args=("-pix_fmt", "yuv420p10le"), tv_ok=False),
+    EncoderSpec("libx265", "libx265", "x265 10bit(软件)", "HEVC", "软件", False,
+                "HEVC 软件编码(10bit):压缩率最高、体积最小,但最慢(1080p 通常 1–3x 速度);播放端需支持 HEVC。",
+                log_name="软件编码 (libx265)", qname="x265 10bit (HEVC)", quality_pix="yuv420p10le"),
+    EncoderSpec("libsvtav1", "libsvtav1", "SVT-AV1(软件)", "AV1", "软件", False,
+                "软件 AV1 编码器:压缩率高于 x265、速度也快一些,但仍明显慢于 x264;只有支持 AV1 的新设备能播。",
+                log_name="软件编码 (libsvtav1)", qname="SVT-AV1"),
+]}
+
+_SCAN_CACHE: Dict[str, List[str]] = {}
 _NVENC_CACHE: Dict[str, bool] = {}
+
+
+def scan_encoders(ffmpeg: str) -> List[EncoderSpec]:
+    """逐个试编,找出当前 ffmpeg 真正可用的编码器(只认注册表里的)。结果按 ffmpeg 路径缓存。"""
+    key = os.path.abspath(ffmpeg)
+    if key not in _SCAN_CACHE:
+        ids: List[str] = []
+        if os.path.isfile(ffmpeg):
+            for eid in ENCODER_ORDER:
+                spec = ENCODERS[eid]
+                if _capability(ffmpeg, ["-c:v", spec.name, *spec.probe_args]):
+                    ids.append(eid)
+        _SCAN_CACHE[key] = ids
+    return [ENCODERS[i] for i in _SCAN_CACHE[key]]
+
+
+def encoder_spec(eid: Optional[str]) -> Optional[EncoderSpec]:
+    return ENCODERS.get(eid or "")
 
 
 def _nvenc_cached(ffmpeg: str) -> bool:
@@ -337,21 +517,101 @@ def _nvenc_cached(ffmpeg: str) -> bool:
     return _NVENC_CACHE[key]
 
 
-def encoder_args(ffmpeg: str, bitrate_kbps: int) -> Tuple[List[str], str]:
-    if _nvenc_cached(ffmpeg):
-        return (
-            ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
-             "-b:v", "%dk" % bitrate_kbps, "-maxrate", "%dk" % int(bitrate_kbps * 1.5),
-             "-bufsize", "%dk" % (bitrate_kbps * 2), "-profile:v", "high", "-level", "4.1"],
-            "NVIDIA 硬编 (h264_nvenc)",
-        )
-    return (
-        ["-c:v", "libx264", "-preset", "medium",
-         "-b:v", "%dk" % bitrate_kbps, "-maxrate", "%dk" % int(bitrate_kbps * 1.5),
-         "-bufsize", "%dk" % (bitrate_kbps * 2), "-profile:v", "high", "-level", "4.1",
-         "-pix_fmt", "yuv420p"],
-        "软件编码 (libx264)",
-    )
+def resolve_tv_encoder(ffmpeg: str, video_encoder: str = "auto") -> EncoderSpec:
+    """老电视模式实际使用的编码器:auto = 沿用旧行为(N 卡硬编优先,不可用回退 libx264)。"""
+    spec = ENCODERS.get(video_encoder or "auto")
+    if spec is not None:
+        return spec
+    return ENCODERS["h264_nvenc"] if _nvenc_cached(ffmpeg) else ENCODERS["libx264"]
+
+
+def _bitrate_args(spec: EncoderSpec, kbps: int) -> List[str]:
+    """老电视模式:按码率编码的参数。"""
+    b, mx, bf = int(kbps), int(kbps * 1.5), int(kbps * 2)
+    c = spec.name
+    if c == "libx264":
+        return ["-c:v", "libx264", "-preset", "medium", "-b:v", "%dk" % b,
+                "-maxrate", "%dk" % mx, "-bufsize", "%dk" % bf,
+                "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p"]
+    if c == "libx265":
+        return ["-c:v", "libx265", "-preset", "medium", "-b:v", "%dk" % b,
+                "-maxrate", "%dk" % mx, "-bufsize", "%dk" % bf,
+                "-profile:v", "main", "-pix_fmt", "yuv420p",
+                "-x265-params", "log-level=error"]
+    if c == "libsvtav1":
+        return ["-c:v", "libsvtav1", "-preset", "8", "-b:v", "%dk" % b]
+    if c.endswith("_nvenc"):
+        args = ["-c:v", c, "-preset", "p5", "-rc", "vbr", "-b:v", "%dk" % b,
+                "-maxrate", "%dk" % mx, "-bufsize", "%dk" % bf]
+        if c == "h264_nvenc":
+            args += ["-profile:v", "high", "-level", "4.1"]
+        elif c == "hevc_nvenc":
+            args += ["-profile:v", "main", "-pix_fmt", "yuv420p"]
+        return args
+    if c.endswith("_qsv"):
+        return ["-c:v", c, "-preset", "medium", "-b:v", "%dk" % b,
+                "-maxrate", "%dk" % mx, "-bufsize", "%dk" % bf]
+    if c.endswith("_amf"):
+        return ["-c:v", c, "-quality", "quality", "-rc", "vbr_peak", "-b:v", "%dk" % b,
+                "-maxrate", "%dk" % mx, "-bufsize", "%dk" % bf]
+    if c == "h264_mf":
+        return ["-c:v", "h264_mf", "-b:v", "%dk" % b]
+    return ["-c:v", c, "-b:v", "%dk" % b]
+
+
+def _mf_quality(q: int) -> int:
+    """CRF(0–51,越小越好) → Media Foundation 质量(0–100,越大越好)。"""
+    return max(1, min(100, 100 - int(q) * 2))
+
+
+def _quality_args(spec: EncoderSpec, q: int, speed: str) -> List[str]:
+    """小丸模式:恒定质量(CRF / CQ / global_quality / CQP)编码的参数。"""
+    c = spec.name
+    if c == "libx264":
+        return ["-c:v", "libx264", "-preset", speed, "-crf", str(q), "-pix_fmt", spec.quality_pix]
+    if c == "libx265":
+        return ["-c:v", "libx265", "-preset", speed, "-crf", str(q),
+                "-pix_fmt", spec.quality_pix, "-x265-params", "log-level=error"]
+    if c == "libsvtav1":
+        return ["-c:v", "libsvtav1", "-preset", "6", "-crf", str(min(int(q), 63)),
+                "-pix_fmt", spec.quality_pix]
+    if c.endswith("_nvenc"):
+        args = ["-c:v", c, "-preset", "p5", "-rc", "vbr", "-cq", str(q), "-b:v", "0"]
+        if c == "hevc_nvenc":
+            args += ["-pix_fmt", "yuv420p"]
+        return args
+    if c.endswith("_qsv"):
+        return ["-c:v", c, "-preset", "medium", "-global_quality", str(q)]
+    if c.endswith("_amf"):
+        return ["-c:v", c, "-quality", "quality", "-rc", "cqp",
+                "-qp_i", str(q), "-qp_p", str(q)]
+    if c == "h264_mf":
+        return ["-c:v", "h264_mf", "-rate_control", "quality", "-quality", str(_mf_quality(q))]
+    return ["-c:v", c, "-crf", str(q)]
+
+
+def quality_note(spec: EncoderSpec, q: int, speed: str) -> str:
+    """恒定质量模式的简短参数说明(日志/预览用)。"""
+    c = spec.name
+    if c in ("libx264", "libx265"):
+        return "CRF%d preset=%s" % (q, speed)
+    if c == "libsvtav1":
+        return "CRF%d preset=6" % min(int(q), 63)
+    if c.endswith("_nvenc"):
+        return "CQ%d" % q
+    if c.endswith("_qsv"):
+        return "global_quality %d" % q
+    if c.endswith("_amf"):
+        return "CQP %d" % q
+    if c == "h264_mf":
+        return "质量 %d/100" % _mf_quality(q)
+    return "CRF%d" % q
+
+
+def encoder_args(ffmpeg: str, bitrate_kbps: int, video_encoder: str = "auto") -> Tuple[List[str], str]:
+    """老电视模式视频编码参数;video_encoder="auto" 时 N 卡硬编优先,否则按指定编码器。"""
+    spec = resolve_tv_encoder(ffmpeg, video_encoder)
+    return _bitrate_args(spec, bitrate_kbps), spec.log_name
 
 
 # ---------------------------------------------------------------------------
@@ -362,12 +622,71 @@ class CancelledError(Exception):
     pass
 
 
+def _remove_partial(path: Path) -> None:
+    """转码失败/取消时清掉半成品,避免下次被「输出已存在」误跳过。"""
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
 def output_path_for(src: str, opts: ConvertOptions) -> Path:
-    """按当前模式计算输出文件路径(与 convert_file 内部逻辑一致)。"""
+    """按当前模式计算输出文件路径(与 convert_file 内部逻辑一致)。
+
+    demo_seconds>0(转换 Demo)时在原名后插入 ".demo{秒数}s",例如 片名.demo10s.1080p.老电视.mp4。
+    """
     src_path = Path(src)
+    base = Path(opts.out_dir) if getattr(opts, "out_dir", "") else src_path.parent
+    demo = float(getattr(opts, "demo_seconds", 0) or 0)
+    tag = (".demo%ds" % int(round(demo))) if demo > 0 else ""
     if opts.mode == MODE_MARUKO:
-        return src_path.parent / (src_path.stem + opts.suffix_m + ".mkv")
-    return src_path.parent / (src_path.stem + opts.suffix + ".mp4")
+        return base / (src_path.stem + tag + opts.suffix_m + ".mkv")
+    return base / (src_path.stem + tag + opts.suffix + ".mp4")
+
+
+def demo_window(opts: "ConvertOptions", duration: float) -> Tuple[float, float]:
+    """Demo 片段窗口 (起点秒, 时长秒):取整段中间 demo_seconds 秒;非 Demo 返回 (0, duration)。"""
+    d = float(getattr(opts, "demo_seconds", 0) or 0)
+    if d <= 0:
+        return 0.0, duration
+    if duration <= 0:
+        return 0.0, d
+    clip = min(d, duration)
+    return max(0.0, (duration - clip) / 2.0), clip
+
+
+def _num(x) -> float:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def source_bitrate_kbps(info: dict) -> int:
+    """从 ffprobe 结果估算源视频码率(kbps):视频流 bit_rate -> 总码率减音频 -> 文件大小/时长。"""
+    streams = info.get("streams", [])
+    fmt = info.get("format") or {}
+    video = None
+    for s in streams:
+        if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic"):
+            video = s
+            break
+    br = _num((video or {}).get("bit_rate"))
+    if br <= 0:
+        total = _num(fmt.get("bit_rate"))
+        if total <= 0:
+            size = _num(fmt.get("size"))
+            dur = _num(fmt.get("duration"))
+            if size > 0 and dur > 0:
+                total = size * 8.0 / dur
+        if total > 0:
+            abr = sum(_num(s.get("bit_rate")) for s in streams if s.get("codec_type") == "audio")
+            br = total - abr if 0 < abr < total else total
+    kbps = int(round(br / 1000.0)) if br > 0 else 0
+    if 0 < kbps < 300:
+        kbps = 300
+    return kbps
 
 
 @dataclass
@@ -377,11 +696,11 @@ class ConvertOptions:
     mode: str = MODE_TV
     # ---- 老电视兼容模式 ----
     style: SubStyle = field(default_factory=lambda: SUB_STYLES[DEFAULT_STYLE_KEY])
-    bitrate_kbps: int = 6000
+    bitrate_kbps: int = 0        # 0=保持原始码率(按源视频码率自动);>0=指定码率
     suffix: str = ".1080p.老电视"
     burn_sub: bool = True
     # ---- 小丸压制模式 ----
-    enc: str = "x264"          # x264 | x26410 | x265
+    enc: str = "x264"          # 旧字段: x264 | x26410 | x265(video_encoder="auto" 时生效)
     crf: int = 18
     speed: str = "medium"      # x264/x265 的 preset
     keep_res: bool = True      # True=保持原分辨率 False=压到 1080p 信箱
@@ -391,18 +710,27 @@ class ConvertOptions:
     suffix_m: str = ".小丸压制"
     # ---- 共用 ----
     overwrite: bool = False
+    video_encoder: str = "auto"  # 编码器 id(见 ENCODERS);auto=按模式自动
+    out_dir: str = ""            # 输出目录;空=与原视频相同目录
+    fps: str = ""                # 输出帧率;空=保持原始帧率(如 "25"、"24000/1001")
+    demo_seconds: float = 0.0    # >0 = 转换 Demo:只取视频中间 N 秒,输出名带 .demo{N}s
+
+
+_LEGACY_MARUKO_ENC = {"x264": "libx264", "x26410": "libx264_10bit", "x265": "libx265"}
+
+
+def maruko_spec(opts: ConvertOptions) -> EncoderSpec:
+    """小丸模式实际使用的编码器:优先 video_encoder;"auto" 时沿用旧 enc 字段。"""
+    spec = ENCODERS.get(opts.video_encoder or "")
+    if spec is None:
+        spec = ENCODERS.get(_LEGACY_MARUKO_ENC.get(opts.enc, "libx264")) or ENCODERS["libx264"]
+    return spec
 
 
 def maruko_encoder_args(opts: ConvertOptions) -> Tuple[List[str], str]:
-    """小丸模式视频编码参数(ffmpeg 内置 libx264/libx265,即 x264/x265 内核)。"""
-    if opts.enc == "x265":
-        return (["-c:v", "libx265", "-preset", opts.speed, "-crf", str(opts.crf),
-                 "-pix_fmt", "yuv420p10le", "-x265-params", "log-level=error"],
-                "x265 10bit (HEVC)")
-    pix = "yuv420p10le" if opts.enc == "x26410" else "yuv420p"
-    name = "x264 10bit" if opts.enc == "x26410" else "x264 8bit"
-    return (["-c:v", "libx264", "-preset", opts.speed, "-crf", str(opts.crf),
-             "-pix_fmt", pix], name)
+    """小丸模式视频编码参数(恒定质量 CRF / CQ / global_quality)。"""
+    spec = maruko_spec(opts)
+    return _quality_args(spec, opts.crf, opts.speed), spec.qname or spec.label
 
 
 def _convert_maruko(src: str, opts: ConvertOptions, dst_path: Path,
@@ -411,9 +739,19 @@ def _convert_maruko(src: str, opts: ConvertOptions, dst_path: Path,
                     log: Callable[[str], None],
                     progress: Callable[[Optional[float], Optional[dict]], None],
                     cancel_event) -> None:
-    """小丸压制模式:x264/x265 CRF 压制,MKV 封装,软字幕优先。"""
+    """小丸压制模式:CRF/CQ 恒定质量压制,MKV 封装,软字幕优先。"""
+    spec = maruko_spec(opts)
     enc_args, enc_name = maruko_encoder_args(opts)
-    log("  视频:%s CRF%d preset=%s" % (enc_name, opts.crf, opts.speed))
+    log("  视频:%s %s" % (enc_name, quality_note(spec, opts.crf, opts.speed)))
+
+    clip_start, clip_dur = demo_window(opts, duration)
+    is_demo = opts.demo_seconds > 0
+    # MKV 输出对输入侧 -ss 的时间戳重排不彻底(会留下前导空白/时长变长):
+    # 改为「输入端预卷 2 秒快速定位 + 输出端精确 -ss/-t 裁剪」,输出时间轴从 0 开始且时长准确。
+    pre = min(clip_start, 2.0) if is_demo else 0.0
+    in_ss, out_ss = clip_start - pre, pre
+    if is_demo:
+        log("  演示:取视频中间 %g 秒(从 %s 起)" % (clip_dur, _hms(clip_start)))
 
     sub_idx, sub_note = None, "不处理字幕"
     need_ass = False
@@ -441,13 +779,29 @@ def _convert_maruko(src: str, opts: ConvertOptions, dst_path: Path,
     tmp_dir = tempfile.mkdtemp(prefix="maruko_")
     try:
         ass_name = None
+        demo_sub_path = None
         if sub_idx is not None and opts.sub_mode == "burn":
             srt_path = extract_srt(opts.ffmpeg, src, sub_idx, tmp_dir, log)
             if srt_path:
                 ass_path = os.path.join(tmp_dir, "subs.ass")
-                n = srt_to_ass(srt_path, ass_path, opts.style)
+                n = srt_to_ass(srt_path, ass_path, opts.style,
+                               offset_sec=in_ss if is_demo else 0.0,
+                               max_sec=(out_ss + clip_dur) if is_demo else None)
                 ass_name = "subs.ass"
                 log("  字幕:已按「%s」样式生成(%d 条)" % (opts.style.key, n))
+        elif sub_idx is not None and opts.sub_mode == "soft" and is_demo:
+            # Demo + 软字幕:输入 -ss 时复制字幕轨时间轴不会对齐,改为抽出字幕、裁剪时间后重新封装
+            srt_path = extract_srt(opts.ffmpeg, src, sub_idx, tmp_dir, log)
+            if srt_path:
+                out_srt = os.path.join(tmp_dir, "demo.srt")
+                n = shift_srt(srt_path, out_srt, clip_start, clip_dur)
+                if n > 0:
+                    demo_sub_path = out_srt
+                    log("  字幕:演示片段字幕已按片段裁剪(%d 条)" % n)
+                else:
+                    log("  字幕:片段内没有字幕,本次不带字幕轨")
+            else:
+                log("  字幕:演示片段无法截取该字幕轨(位图等),本次不带字幕轨")
 
         vf_parts: List[str] = []
         if not opts.keep_res:
@@ -455,7 +809,9 @@ def _convert_maruko(src: str, opts: ConvertOptions, dst_path: Path,
                          "scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos" % (TARGET_W, TARGET_H),
                          "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                          "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black" % (TARGET_W, TARGET_H)]
-        pix = "yuv420p10le" if (opts.enc != "x264") else "yuv420p"
+        if opts.fps:
+            vf_parts.append("fps=%s" % opts.fps)
+        pix = spec.quality_pix
         if ass_name:
             vf_parts.append("subtitles=subs.ass")
         if vf_parts:
@@ -465,10 +821,15 @@ def _convert_maruko(src: str, opts: ConvertOptions, dst_path: Path,
             vf = None
 
         cmd = [opts.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-               "-nostats", "-progress", "pipe:1", "-i", str(src),
-               "-map", "0:v:0"]
+               "-nostats", "-progress", "pipe:1"]
+        if is_demo and in_ss > 0:
+            cmd += ["-ss", "%.3f" % in_ss]
+        cmd += ["-i", str(src), "-map", "0:V:0"]
         cmd += audio_args
-        if sub_idx is not None and opts.sub_mode == "soft":
+        # Demo + 软字幕:先把正片转到临时 MKV,再与裁剪好的字幕单独封装(避免 -ss 与第二路字幕输入时间轴错位)
+        demo_soft = is_demo and opts.sub_mode == "soft" and sub_idx is not None
+        stage_out = os.path.join(tmp_dir, "demo_stage.mkv") if demo_soft else str(dst_path)
+        if sub_idx is not None and opts.sub_mode == "soft" and not demo_soft:
             cmd += ["-map", "0:%d" % sub_idx, "-c:s", "copy", "-disposition:s:0", "default"]
             log("  轨道:字幕轨封装为默认轨(播放器可开关)")
         else:
@@ -476,13 +837,53 @@ def _convert_maruko(src: str, opts: ConvertOptions, dst_path: Path,
         cmd += ["-dn"]
         if vf:
             cmd += ["-vf", vf]
-        cmd += ["-map_metadata", "0"] + enc_args + [str(dst_path)]
+        cmd += ["-map_metadata", "0"] + enc_args
+        if is_demo:
+            cmd += ["-ss", "%.3f" % out_ss, "-t", "%.3f" % clip_dur]
+        cmd += [stage_out]
 
         log("  容器:MKV(保留章节/多轨)")
-        _run_with_progress(cmd, duration, progress, cancel_event, cwd=tmp_dir if ass_name else None)
+        try:
+            _run_with_progress(cmd, clip_dur if is_demo else duration, progress, cancel_event,
+                               cwd=tmp_dir if ass_name else None)
+            if demo_soft:
+                if demo_sub_path:
+                    rcmd = [opts.ffmpeg, "-y", "-v", "error", "-i", stage_out, "-i", demo_sub_path,
+                            "-map", "0", "-map", "1:0", "-c", "copy", "-c:s", "srt",
+                            "-disposition:s:0", "default", "-map_metadata", "0", str(dst_path)]
+                    r = subprocess.run(rcmd, capture_output=True, text=True, encoding="utf-8",
+                                       errors="replace", timeout=300, creationflags=_NO_WINDOW)
+                    if r.returncode != 0 or not os.path.isfile(dst_path):
+                        raise RuntimeError("字幕封装失败:%s" % (r.stderr or "").strip()[:300])
+                    log("  轨道:字幕轨封装为默认轨(播放器可开关)")
+                else:
+                    shutil.move(stage_out, str(dst_path))
+        except BaseException:
+            _remove_partial(dst_path)
+            raise
         log("  完成 -> %s" % dst_path.name)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _hms(sec: float) -> str:
+    """秒 -> h:mm:ss(日志里显示片段时间点)。"""
+    t = int(max(0, sec))
+    return "%d:%02d:%02d" % (t // 3600, (t % 3600) // 60, t % 60)
+
+
+def _terminate_proc(proc: subprocess.Popen) -> None:
+    """结束子进程并确实等到它退出(先 terminate,超时再 kill)。"""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    except Exception:
+        pass
 
 
 def _run_with_progress(cmd: List[str], duration: float,
@@ -500,14 +901,23 @@ def _run_with_progress(cmd: List[str], duration: float,
             if len(err_tail) > 30:
                 err_tail.pop(0)
 
-    import threading
     t_err = threading.Thread(target=_drain_err, daemon=True)
     t_err.start()
+
+    if cancel_event is not None:
+        # 看门狗:ffmpeg 尚未吐出进度行时也能及时响应取消
+        def _watch_cancel():
+            while proc.poll() is None:
+                if cancel_event.wait(0.2):
+                    _terminate_proc(proc)
+                    return
+
+        threading.Thread(target=_watch_cancel, daemon=True).start()
 
     info: dict = {}
     for line in proc.stdout:
         if cancel_event is not None and cancel_event.is_set():
-            proc.terminate()
+            _terminate_proc(proc)
             raise CancelledError()
         if line.startswith("out_time_us="):
             try:
@@ -529,6 +939,8 @@ def _run_with_progress(cmd: List[str], duration: float,
             info["fps"] = line.split("=", 1)[1].strip()
     t_err.join(timeout=5)
     proc.wait()
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError()
     if proc.returncode != 0:
         detail = "\n".join(err_tail[-8:])
         raise RuntimeError("ffmpeg 失败(代码 %d):\n%s" % (proc.returncode, detail))
@@ -541,11 +953,20 @@ def convert_file(src: str, opts: ConvertOptions,
     """转换单个文件,返回输出路径。取消时抛 CancelledError,失败抛 RuntimeError。"""
     if cancel_event is not None and cancel_event.is_set():
         raise CancelledError()
-    src_path = Path(src)
+    # 统一成绝对路径:主转码会在临时目录(cwd=tmp_dir)里跑,相对路径会找不到输入/把输出写进临时目录
+    src_path = Path(os.path.abspath(src))
+    src = str(src_path)
     dst_path = output_path_for(src, opts)
     log("转换:%s" % src_path.name)
 
-    if dst_path.exists() and not opts.overwrite:
+    if opts.out_dir:
+        try:
+            os.makedirs(opts.out_dir, exist_ok=True)
+        except OSError as e:
+            raise RuntimeError("无法创建输出目录 %s:%s" % (opts.out_dir, e))
+
+    is_demo = float(getattr(opts, "demo_seconds", 0) or 0) > 0
+    if dst_path.exists() and not opts.overwrite and not is_demo:
         log("  跳过:输出文件已存在(%s)" % dst_path.name)
         progress(1.0, None)
         return str(dst_path)
@@ -575,6 +996,10 @@ def convert_file(src: str, opts: ConvertOptions,
         sub_idx, sub_note = pick_subtitle_track(streams)
         log("  字幕:" + sub_note)
 
+    clip_start, clip_dur = demo_window(opts, duration)
+    if is_demo:
+        log("  演示:取视频中间 %g 秒(从 %s 起)" % (clip_dur, _hms(clip_start)))
+
     tmp_dir = tempfile.mkdtemp(prefix="tvconv_")
     try:
         ass_path = None
@@ -582,17 +1007,31 @@ def convert_file(src: str, opts: ConvertOptions,
             srt_path = extract_srt(opts.ffmpeg, str(src_path), sub_idx, tmp_dir, log)
             if srt_path:
                 ass_path = os.path.join(tmp_dir, "subs.ass")
-                n = srt_to_ass(srt_path, ass_path, opts.style)
+                n = srt_to_ass(srt_path, ass_path, opts.style,
+                               offset_sec=clip_start if is_demo else 0.0,
+                               max_sec=clip_dur if is_demo else None)
                 log("  字幕:已按「%s」样式生成(%d 条)" % (opts.style.key, n))
             else:
                 log("  字幕:提取失败,改为不烧字幕")
 
-        enc_args, enc_name = encoder_args(opts.ffmpeg, opts.bitrate_kbps)
-        log("  视频:H.264 %s %dkbps" % (enc_name, opts.bitrate_kbps))
+        tv_spec = resolve_tv_encoder(opts.ffmpeg, opts.video_encoder)
+        bitrate = int(opts.bitrate_kbps or 0)
+        if bitrate <= 0:
+            bitrate = source_bitrate_kbps(info)
+            if bitrate > 0:
+                log("  码率:保持原始码率(约 %dkbps)" % bitrate)
+            else:
+                bitrate = 6000
+                log("  码率:未能探测到原始码率,回退 6000kbps")
+        enc_args, enc_name = encoder_args(opts.ffmpeg, bitrate, opts.video_encoder)
+        log("  视频:%s %s %dkbps%s" % (tv_spec.codec, enc_name, bitrate,
+                                       (" · fps=%s" % opts.fps) if opts.fps else " · 保持原始帧率"))
 
         cmd = [opts.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-               "-nostats", "-progress", "pipe:1", "-i", str(src_path),
-               "-map", "0:v:0"]
+               "-nostats", "-progress", "pipe:1"]
+        if is_demo:
+            cmd += ["-ss", "%.3f" % clip_start, "-t", "%.3f" % clip_dur]
+        cmd += ["-i", str(src_path), "-map", "0:V:0"]
         if audio_idx is not None:
             cmd += ["-map", "0:%d" % audio_idx]
             if audio_mode == "copy":
@@ -601,11 +1040,16 @@ def convert_file(src: str, opts: ConvertOptions,
                 cmd += ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
         else:
             cmd += ["-an"]
-        cmd += ["-sn", "-dn", "-vf", build_video_filter("subs.ass" if ass_path else None),
+        cmd += ["-sn", "-dn",
+                "-vf", build_video_filter("subs.ass" if ass_path else None, opts.fps),
                 "-map_metadata", "0", "-movflags", "+faststart"]
         cmd += enc_args + [str(dst_path)]
 
-        _run_with_progress(cmd, duration, progress, cancel_event, cwd=tmp_dir)
+        try:
+            _run_with_progress(cmd, clip_dur if is_demo else duration, progress, cancel_event, cwd=tmp_dir)
+        except BaseException:
+            _remove_partial(dst_path)
+            raise
         progress(1.0, None)
         log("  完成 -> %s" % dst_path.name)
         return str(dst_path)
@@ -653,17 +1097,37 @@ VF_EXPLAIN = [
      "像素格式,兼容性最广"),
 ]
 
-FLAG_EXPLAIN = [
-    ("-map 0:v:0", "取第一条视频轨"),
-    ("-map 0:<音轨号>", "音频:源里是 AAC 立体声 → -c:a copy 直接复制零损失;否则 → -c:a aac -b:a 192k -ac 2(5.1 自动下混)"),
-    ("-sn -dn", "字幕轨/数据轨不写入 MP4(字幕已经烧进画面)"),
-    ("-c:v h264_nvenc", "NVIDIA 硬件编码;无 N 卡自动回退 -c:v libx264 软编"),
-    ("-preset p5 -rc vbr", "p5 质量档 + 动态码率,速度画质均衡"),
-    ("-b:v/-maxrate/-bufsize", "平均码率 / 峰值 / 缓冲,稳画质控体积(界面里可改)"),
-    ("-profile:v high -level 4.1", "H.264 兼容档位,老电视时代的解码器都支持"),
-    ("-movflags +faststart", "索引移到文件头:点开即播、支持边下边播"),
-    ("-map_metadata 0", "保留源文件的标题等元数据"),
-]
+def tv_flag_explain(spec: EncoderSpec) -> List[Tuple[str, str]]:
+    """老电视模式的参数解释,编码器相关行按实际所选编码器生成。"""
+    rows: List[Tuple[str, str]] = [
+        ("-map 0:V:0", "取第一条视频轨(大写 V:排除 MKV 封面等附加图片流)"),
+        ("-map 0:<音轨号>", "音频:源里是 AAC 立体声 → -c:a copy 直接复制零损失;否则 → -c:a aac -b:a 192k -ac 2(5.1 自动下混)"),
+        ("-sn -dn", "字幕轨/数据轨不写入 MP4(字幕已经烧进画面)"),
+        ("-c:v %s" % spec.name, "%s:%s" % ("硬件编码" if spec.hw else "软件编码", spec.desc)),
+    ]
+    c = spec.name
+    if c.endswith("_nvenc"):
+        rows.append(("-preset p5 -rc vbr", "NVENC p5 质量档 + VBR 动态码率,速度画质均衡"))
+    elif c.endswith("_qsv"):
+        rows.append(("-preset medium", "QSV 预设档(veryfast…veryslow),medium 折中"))
+    elif c.endswith("_amf"):
+        rows.append(("-quality quality -rc vbr_peak", "AMF 质量优先 + 峰值动态码率"))
+    elif c in ("libx264", "libx265"):
+        rows.append(("-preset medium", "软件编码预设档,medium 为质量/速度折中"))
+    elif c == "libsvtav1":
+        rows.append(("-preset 8", "SVT-AV1 速度档(0–13,越大越快),8 偏快"))
+    rows.append(("-b:v/-maxrate/-bufsize", "平均码率 / 峰值 / 缓冲:勾选「保持原始码率」(默认)时按源视频原始码率自动填入,也可改为固定码率"))
+    if spec.codec == "H.264":
+        rows.append(("-profile:v high -level 4.1", "H.264 兼容档位,老电视时代的解码器都支持"))
+    rows += [
+        ("-movflags +faststart", "索引移到文件头:点开即播、支持边下边播"),
+        ("-map_metadata 0", "保留源文件的标题等元数据"),
+    ]
+    return rows
+
+
+# 兼容旧代码:未指定编码器时的解释列表 = 自动档(N 卡硬编优先)
+FLAG_EXPLAIN = tv_flag_explain(ENCODERS["h264_nvenc"])
 
 
 def style_desc(s: SubStyle) -> str:
@@ -683,7 +1147,7 @@ def style_desc(s: SubStyle) -> str:
 
 
 MARUKO_FLAG_EXPLAIN = [
-    ("-map 0:v:0", "取第一条视频轨"),
+    ("-map 0:V:0", "取第一条视频轨(大写 V:排除 MKV 封面等附加图片流)"),
     ("-crf <数值>", "恒定质量压制:数值越小画质越高、体积越大。18≈接近无损观感;23≈通用;小丸工具箱同款思路"),
     ("-preset <速度>", "编码速度与压缩比权衡:slow 压得更小但更慢,medium 折中"),
     ("-pix_fmt yuv420p10le", "10bit 高位深:渐变更平滑、暗部不易色带,同画质体积更小;老设备可能不兼容(8bit 则为 yuv420p)"),
@@ -696,11 +1160,14 @@ MARUKO_FLAG_EXPLAIN = [
 def _maruko_rows(opts: ConvertOptions) -> List[Tuple[str, str]]:
     rows: List[Tuple[str, str]] = []
     out_name = "视频名%s.mkv" % opts.suffix_m
+    spec = maruko_spec(opts)
     enc_args, enc_name = maruko_encoder_args(opts)
 
-    rows.append(("h1", "预设「小丸压制模式」将执行以下流程"))
-    rows.append(("exp", "目标:原分辨率(可选压到 1080p)x264/x265 CRF 恒定质量压制,MKV 封装,软字幕优先;"
+    rows.append(("h1", "「小丸压制模式」将执行以下流程"))
+    rows.append(("exp", "目标:原分辨率(可选压到 1080p)恒定质量压制,MKV 封装,软字幕优先;"
                         "追求「体积小、画质好、可收藏」。注意:这不是老电视兼容取向,电视盒子多数放不了 MKV 软字幕。"))
+    if opts.out_dir:
+        rows.append(("exp", "输出目录:%s(文件名仍带后缀,便于与原文件区分)" % opts.out_dir))
     rows.append(("gap", ""))
 
     rows.append(("h1", "① 探测轨道"))
@@ -721,13 +1188,15 @@ def _maruko_rows(opts: ConvertOptions) -> List[Tuple[str, str]]:
                      "scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos",
                      "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                      "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black"]
+    if opts.fps:
+        vf_parts.append("fps=%s" % opts.fps)
     if opts.sub_mode == "burn":
         vf_parts.append("subtitles=subs.ass")
-    vf_display = ",".join(vf_parts + ["format=%s" % ("yuv420p10le" if opts.enc != "x264" else "yuv420p")]) if vf_parts else ""
+    vf_display = ",".join(vf_parts + ["format=%s" % spec.quality_pix]) if vf_parts else ""
     vf_txt = '-vf "%s" ' % vf_display if vf_display else ""
     audio_txt = "-c:a copy" if opts.audio == "copy" else "-c:a aac -b:a %dk -ac 2" % opts.aac_kbps
     sub_txt = "-map 0:<字幕轨号> -c:s copy -disposition:s default" if opts.sub_mode == "soft" else "-sn"
-    rows.append(("cmd", 'ffmpeg -y -i "输入文件" -map 0:v:0 -map 0:<音轨号> %s -dn %s%s '
+    rows.append(("cmd", 'ffmpeg -y -i "输入文件" -map 0:V:0 -map 0:<音轨号> %s -dn %s%s '
                         '-map_metadata 0 %s "%s"' % (sub_txt, vf_txt, audio_txt, " ".join(enc_args), out_name)))
     if not vf_display:
         rows.append(("exp", "· 保持原分辨率且不烧字幕时,画面原样交给编码器,不经过任何滤镜(转码损耗最小)"))
@@ -736,8 +1205,10 @@ def _maruko_rows(opts: ConvertOptions) -> List[Tuple[str, str]]:
     rows.append(("h1", "关键参数解释"))
     for flag, d in MARUKO_FLAG_EXPLAIN:
         rows.append(("exp", "  %s   %s" % (flag, d)))
-    rows.append(("exp", "  编码器:%s;输出 MKV 容器(保留章节/多轨,不需要 faststart)" % enc_name))
-    if opts.enc == "x26410":
+    rows.append(("exp", "  编码器:%s(%s,%s);输出 MKV 容器(保留章节/多轨,不需要 faststart)"
+                 % (enc_name, "硬件编码" if spec.hw else "软件编码",
+                    quality_note(spec, opts.crf, opts.speed))))
+    if spec.id == "libx264_10bit":
         rows.append(("exp", "  提示:当前 ffmpeg %s 10bit x264 支持" % ("确认支持" if x264_10bit_ok(opts.ffmpeg) else "未确认支持,开始转换时如失败请改用 x264 8bit")))
     return rows
 
@@ -753,13 +1224,22 @@ def preview_plan(opts: ConvertOptions, enc_note: Optional[str] = None) -> List[T
     out_name = "视频名%s.mp4" % opts.suffix
     tools_ready = os.path.isfile(opts.ffmpeg)
 
-    enc_args, enc_name = encoder_args(opts.ffmpeg, opts.bitrate_kbps)
+    spec = resolve_tv_encoder(opts.ffmpeg, opts.video_encoder)
+    keep_br = int(opts.bitrate_kbps or 0) <= 0
+    enc_args, enc_name = encoder_args(opts.ffmpeg, 6000 if keep_br else opts.bitrate_kbps, opts.video_encoder)
+    if keep_br:
+        # 保持原始码率:命令里的码率数值要按每个源视频探测,这里用占位符示意
+        enc_args = [a.replace("6000k", "<原码率>k").replace("9000k", "<1.5×原码率>k")
+                     .replace("12000k", "<2×原码率>k") for a in enc_args]
+    auto_pick = (opts.video_encoder or "auto") not in ENCODERS
     if not tools_ready:
-        enc_name = "开始转换时自动检测(N 卡硬编优先)"
+        enc_name = ("开始转换时自动检测(N 卡硬编优先)" if auto_pick
+                    else "开始转换时按所选编码器执行(%s)" % spec.label)
+    out_where = ("输出保存到指定目录:%s。" % opts.out_dir) if opts.out_dir else "输出保存在原视频同一目录。"
 
-    rows.append(("h1", "预设「老电视兼容模式」将执行以下流程"))
-    rows.append(("exp", "目标:任意输入 → 1920×1080 H.264/AAC MP4;画面不变形(非 16:9 自动垫黑边);"
-                        "烧录简中字幕;老电视可硬解。输出保存在原视频同一目录。"))
+    rows.append(("h1", "「老电视兼容模式」将执行以下流程"))
+    rows.append(("exp", "目标:任意输入 → 1920×1080 %s/%s MP4;画面不变形(非 16:9 自动垫黑边);"
+                        "烧录简中字幕;老电视可硬解。%s" % (spec.codec, "AAC", out_where)))
     rows.append(("gap", ""))
 
     rows.append(("h1", "① 探测轨道"))
@@ -776,16 +1256,27 @@ def preview_plan(opts: ConvertOptions, enc_note: Optional[str] = None) -> List[T
         rows.append(("gap", ""))
 
     rows.append(("h1", "③ 主转码"))
-    rows.append(("cmd", 'ffmpeg -y -i "输入文件" -map 0:v:0 -map 0:<音轨号> -sn -dn '
+    rows.append(("cmd", 'ffmpeg -y -i "输入文件" -map 0:V:0 -map 0:<音轨号> -sn -dn '
                         '-vf "%s" -c:a <音频参数> -map_metadata 0 -movflags +faststart '
-                        '%s "%s"' % (build_video_filter("subs.ass" if opts.burn_sub else None),
+                        '%s "%s"' % (build_video_filter("subs.ass" if opts.burn_sub else None, opts.fps),
                                      " ".join(enc_args), out_name)))
+    if keep_br:
+        rows.append(("exp", "· 码率:保持原始码率的默认值 —— 转换时按每个源视频的原始码率自动填入 -b:v(探测不到时用 6000k);已关闭时按界面填写的码率"))
+    else:
+        rows.append(("exp", "· 码率:%dkbps(固定);勾选「保持原始码率」后改为按源视频码率自动" % int(opts.bitrate_kbps)))
+    if opts.fps:
+        rows.append(("exp", "· 帧率:统一输出为 %s fps(-vf fps=%s)" % (opts.fps, opts.fps)))
+    else:
+        rows.append(("exp", "· 帧率:保持原始帧率(滤镜链不加 fps)"))
     if not tools_ready:
-        rows.append(("exp", "· 当前 ffmpeg 未就绪,以上编码器参数以 NVIDIA 硬编为例;开始转换时会按实际硬件自动确认"))
+        rows.append(("exp", "· 当前 ffmpeg 未就绪,以上仅为命令示意;开始转换时会按所选编码器的实际参数执行"))
     rows.append(("gap", ""))
 
     rows.append(("h1", "滤镜链逐段解释 -vf"))
-    for seg, d in VF_EXPLAIN:
+    vf_rows = list(VF_EXPLAIN)
+    if opts.fps:
+        vf_rows.insert(4, ("fps=%s" % opts.fps, "统一帧率:按目标帧率重采样(丢帧/补帧),默认保持原始帧率"))
+    for seg, d in vf_rows:
         if seg.startswith("subtitles") and not opts.burn_sub:
             continue
         rows.append(("cmd", "  " + seg))
@@ -793,7 +1284,7 @@ def preview_plan(opts: ConvertOptions, enc_note: Optional[str] = None) -> List[T
     rows.append(("gap", ""))
 
     rows.append(("h1", "关键参数解释"))
-    for flag, d in FLAG_EXPLAIN:
+    for flag, d in tv_flag_explain(spec):
         rows.append(("exp", "  %s   %s" % (flag, d)))
     rows.append(("exp", "  编码器:%s" % enc_name))
     return rows
@@ -814,10 +1305,14 @@ def main(argv: List[str]) -> int:
     ap.add_argument("inputs", nargs="+", help="视频文件或目录")
     ap.add_argument("--mode", default=MODE_TV, choices=[MODE_TV, MODE_MARUKO], help="转换模式")
     ap.add_argument("--style", default=DEFAULT_STYLE_KEY, help="[老电视] 字幕样式: %s" % " | ".join(SUB_STYLES))
-    ap.add_argument("--bitrate", type=int, default=6000, help="[老电视] 视频码率 kbps,默认 6000")
+    ap.add_argument("--bitrate", type=int, default=0, help="[老电视] 视频码率 kbps,0=保持原始码率(默认)")
+    ap.add_argument("--fps", default="", help="输出帧率(如 25 / 24000/1001),空=保持原始帧率(默认)")
     ap.add_argument("--suffix", default=".1080p.老电视", help="[老电视] 输出文件名后缀")
     ap.add_argument("--no-sub", action="store_true", help="[老电视] 不烧录字幕")
-    ap.add_argument("--enc", default="x264", choices=["x264", "x26410", "x265"], help="[小丸] 编码器")
+    ap.add_argument("--enc", default="x264", choices=["x264", "x26410", "x265"], help="[小丸] 编码器(旧参数,video-encoder=auto 时生效)")
+    ap.add_argument("--video-encoder", default="auto",
+                    help="视频编码器 id:auto 或 %s" % " | ".join(ENCODER_ORDER))
+    ap.add_argument("--out-dir", default="", help="输出目录(默认与原视频同目录)")
     ap.add_argument("--crf", type=int, default=18, help="[小丸] CRF 质量值(越小画质越高),默认 18")
     ap.add_argument("--speed", default="medium", choices=SPEED_PRESETS, help="[小丸] 编码速度档")
     ap.add_argument("--limit-1080p", action="store_true", help="[小丸] 压到 1080p 信箱(默认保持原分辨率)")
@@ -848,7 +1343,9 @@ def main(argv: List[str]) -> int:
                           enc=args.enc, crf=args.crf, speed=args.speed,
                           keep_res=not args.limit_1080p, sub_mode=args.sub_mode,
                           audio=args.mk_audio, aac_kbps=args.aac_kbps,
-                          suffix_m=args.suffix_m, overwrite=args.overwrite)
+                          suffix_m=args.suffix_m, overwrite=args.overwrite,
+                          video_encoder=args.video_encoder, out_dir=args.out_dir,
+                          fps=args.fps)
 
     files = collect_videos(args.inputs)
     if not files:
@@ -870,5 +1367,4 @@ def main(argv: List[str]) -> int:
 
 
 if __name__ == "__main__":
-    import sys
     sys.exit(main(sys.argv[1:]))
