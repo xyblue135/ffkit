@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="assets/icon.png" width="112" alt="tv_ffmpeg_converter 图标">
+<img src="assets/icon.png" width="112" alt="ffkit 图标">
 
-# tv_ffmpeg_converter
+# ffkit
 
-**一款基于 FFmpeg 的 Windows 视频转换工具：老电视兼容 × 压制，双模式批量转换，编码器自动扫描、自由选择**
+**FFKit · 基于 FFmpeg 的 Windows 多场景视频工具箱：老电视兼容 × 压制，双模式批量转换，编码器自动扫描、自由选择**
 
 [![Platform](https://img.shields.io/badge/platform-Windows-blue)](#)
 [![Python](https://img.shields.io/badge/python-3.8%2B-informational)](#)
@@ -21,7 +21,7 @@
 
 ## 这是什么
 
-把下载到的任意视频（4K / 2K / 1080p …）转成目标格式。输出文件固定生成在**原视频的同一目录**（追加后缀），不需要额外配置输出路径。提供两套取向完全不同的模式：
+当前内置两个场景模块：**老电视兼容**、**压制**（后续会在同一套核心上继续扩展更多基于 FFmpeg 的场景模块）。把下载到的任意视频（4K / 2K / 1080p …）转成目标格式。输出文件固定生成在**原视频的同一目录**（追加后缀），不需要额外配置输出路径。提供两套取向完全不同的模式：
 
 | | 🖥 老电视兼容模式 | 🎞 压制模式 |
 |---|---|---|
@@ -73,8 +73,8 @@
 ## 🚀 快速开始
 
 ```bat
-git clone https://github.com/xyblue135/tv_ffmpeg_converter.git
-cd tv_ffmpeg_converter
+git clone https://github.com/xyblue135/ffkit.git
+cd ffkit
 python -m pip install customtkinter tkinterdnd2
 ```
 
@@ -155,7 +155,7 @@ ffmpeg -y -i "输入文件" -map 0:V:0 -map 0:<音轨号> -sn -dn ^
 ## 🗂 项目结构
 
 ```
-tv_ffmpeg_converter/
+ffkit/
 ├── converter.py        # 核心转换逻辑（轨道探测、字幕提取、SRT→ASS、滤镜链、编码器注册表与扫描、命令生成、Demo 片段），不依赖界面
 ├── gui.py              # CustomTkinter 界面（五区布局；主题令牌集中在 THEME / SP / 控件规格）
 ├── 启动转换器.bat       # 双击启动

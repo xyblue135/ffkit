@@ -1,5 +1,5 @@
 @echo off
-rem 老电视兼容模式 · 视频转换器 启动脚本
+rem ffkit (FFmpeg 工具包) 启动脚本
 chcp 65001 >nul
 set "DIR=%~dp0"
 

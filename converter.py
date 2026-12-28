@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-老电视兼容模式视频转换器 —— 核心转换逻辑(与界面解耦,便于日后移植到 Java)
+ffkit —— 核心转换逻辑(基于 FFmpeg,与界面解耦,便于日后移植到 Java)
 
-流水线(即 GUI 里"老电视兼容模式"预设):
+流水线(即 GUI 里"老电视兼容模式"):
   1. 任意输入分辨率/比例 -> 归一方形像素 -> 等比缩进 1920x1080 -> 居中垫黑边(信箱/邮筒)
   2. 烧录字幕: 优先"简体中文"文本字幕轨 -> 提取为 SRT -> 按所选样式生成
      PlayRes=1920x1080 的 ASS(样式值即真实像素) -> libass 烧录
@@ -1302,7 +1302,7 @@ def main(argv: List[str]) -> int:
         except Exception:
             pass
     import argparse
-    ap = argparse.ArgumentParser(description="老电视兼容 / 压制 双模式视频转换(核心模块)")
+    ap = argparse.ArgumentParser(description="ffkit 核心模块:老电视兼容 / 压制 双模式视频转换")
     ap.add_argument("inputs", nargs="+", help="视频文件或目录")
     ap.add_argument("--mode", default=MODE_TV, choices=[MODE_TV, MODE_PRESS], help="转换模式")
     ap.add_argument("--style", default=DEFAULT_STYLE_KEY, help="[老电视] 字幕样式: %s" % " | ".join(SUB_STYLES))

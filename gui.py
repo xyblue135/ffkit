@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-视频转换器 —— 图形界面(CustomTkinter)
+ffkit —— 图形界面(CustomTkinter)
 
 布局(自上而下,五区):
   ① 顶部应用栏: 图标 + 名称 + 模式切换 + FFmpeg 环境状态(路径配置折叠在「环境设置」里)
@@ -145,7 +145,7 @@ class App(ctk.CTk):
         ctk.set_default_color_theme("blue")
         self.T = THEME
 
-        self.title("视频转换器")
+        self.title("ffkit · FFmpeg 工具包")
         self.geometry("1240x880")
         self.minsize(1060, 740)
         self._setup_icon()
@@ -256,7 +256,7 @@ class App(ctk.CTk):
             try:
                 import ctypes
                 ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                    "xyblue135.tv_ffmpeg_converter")
+                    "xyblue135.ffkit")
             except Exception:
                 pass
         self._icon_photo = None
@@ -342,8 +342,8 @@ class App(ctk.CTk):
         if self._logo_small is not None:
             tk.Label(left, image=self._logo_small, bg=T["card"], bd=0,
                      highlightthickness=0).pack(side="left")
-        ctk.CTkLabel(left, text="视频转换器", font=self._f(15, "bold"), text_color=T["fg"]).pack(side="left", padx=(10, 0))
-        ctk.CTkLabel(left, text="FFmpeg 转码", font=SMALL_FONT, text_color=T["faint"]).pack(side="left", padx=(8, 0))
+        ctk.CTkLabel(left, text="ffkit", font=self._f(15, "bold"), text_color=T["fg"]).pack(side="left", padx=(10, 0))
+        ctk.CTkLabel(left, text="FFmpeg 工具包", font=SMALL_FONT, text_color=T["faint"]).pack(side="left", padx=(8, 0))
 
         seg = ctk.CTkFrame(bar, fg_color=T["field"], corner_radius=8)
         seg.pack(side="left", padx=(28, 0))
