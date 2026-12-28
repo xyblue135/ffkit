@@ -90,7 +90,8 @@ DEFAULT_STYLE_KEY = "白字细描边 1px(推荐)"
 # ---------------------------------------------------------------------------
 
 MODE_TV = "老电视兼容模式"      # ffmpeg 转码:1080p 信箱黑边 + 硬字幕 + MP4,兼容性优先
-MODE_MARUKO = "小丸压制模式"    # x264/x265 CRF 恒定质量压制 + MKV 软字幕,画质/体积优先
+MODE_PRESS = "压制模式"     # x264/x265 CRF 恒定质量压制 + MKV 软字幕,画质/体积优先
+MODE_MARUKO = MODE_PRESS     # 旧名兼容(值相同)
 
 SPEED_PRESETS = ["ultrafast", "superfast", "veryfast", "faster", "fast",
                  "medium", "slow", "slower", "veryslow", "placebo"]
@@ -428,8 +429,8 @@ class EncoderSpec:
     hw: bool                 # 是否硬件编码
     desc: str                # 一句话解释(界面下方说明)
     log_name: str = ""       # 日志/命令预览里的名字
-    qname: str = ""          # 小丸(恒定质量)模式里的名字,空则用 label
-    quality_pix: str = "yuv420p"      # 小丸模式的像素格式
+    qname: str = ""          # 压制(恒定质量)模式里的名字,空则用 label
+    quality_pix: str = "yuv420p"      # 压制模式的像素格式
     probe_args: Tuple[str, ...] = ()  # 试编探测时附加参数
     tv_ok: bool = True       # 能否用于老电视兼容模式(码率模式)
 
@@ -565,7 +566,7 @@ def _mf_quality(q: int) -> int:
 
 
 def _quality_args(spec: EncoderSpec, q: int, speed: str) -> List[str]:
-    """小丸模式:恒定质量(CRF / CQ / global_quality / CQP)编码的参数。"""
+    """压制模式:恒定质量(CRF / CQ / global_quality / CQP)编码的参数。"""
     c = spec.name
     if c == "libx264":
         return ["-c:v", "libx264", "-preset", speed, "-crf", str(q), "-pix_fmt", spec.quality_pix]
@@ -640,7 +641,7 @@ def output_path_for(src: str, opts: ConvertOptions) -> Path:
     base = Path(opts.out_dir) if getattr(opts, "out_dir", "") else src_path.parent
     demo = float(getattr(opts, "demo_seconds", 0) or 0)
     tag = (".demo%ds" % int(round(demo))) if demo > 0 else ""
-    if opts.mode == MODE_MARUKO:
+    if opts.mode == MODE_PRESS:
         return base / (src_path.stem + tag + opts.suffix_m + ".mkv")
     return base / (src_path.stem + tag + opts.suffix + ".mp4")
 
@@ -699,7 +700,7 @@ class ConvertOptions:
     bitrate_kbps: int = 0        # 0=保持原始码率(按源视频码率自动);>0=指定码率
     suffix: str = ".1080p.老电视"
     burn_sub: bool = True
-    # ---- 小丸压制模式 ----
+    # ---- 压制模式 ----
     enc: str = "x264"          # 旧字段: x264 | x26410 | x265(video_encoder="auto" 时生效)
     crf: int = 18
     speed: str = "medium"      # x264/x265 的 preset
@@ -707,7 +708,7 @@ class ConvertOptions:
     sub_mode: str = "soft"     # soft=封装软字幕 burn=烧录 none=不处理
     audio: str = "copy"        # copy=原样复制 aac=压制成 AAC
     aac_kbps: int = 192
-    suffix_m: str = ".小丸压制"
+    suffix_m: str = ".压制"
     # ---- 共用 ----
     overwrite: bool = False
     video_encoder: str = "auto"  # 编码器 id(见 ENCODERS);auto=按模式自动
@@ -716,32 +717,32 @@ class ConvertOptions:
     demo_seconds: float = 0.0    # >0 = 转换 Demo:只取视频中间 N 秒,输出名带 .demo{N}s
 
 
-_LEGACY_MARUKO_ENC = {"x264": "libx264", "x26410": "libx264_10bit", "x265": "libx265"}
+_LEGACY_PRESS_ENC = {"x264": "libx264", "x26410": "libx264_10bit", "x265": "libx265"}
 
 
-def maruko_spec(opts: ConvertOptions) -> EncoderSpec:
-    """小丸模式实际使用的编码器:优先 video_encoder;"auto" 时沿用旧 enc 字段。"""
+def press_spec(opts: ConvertOptions) -> EncoderSpec:
+    """压制模式实际使用的编码器:优先 video_encoder;"auto" 时沿用旧 enc 字段。"""
     spec = ENCODERS.get(opts.video_encoder or "")
     if spec is None:
-        spec = ENCODERS.get(_LEGACY_MARUKO_ENC.get(opts.enc, "libx264")) or ENCODERS["libx264"]
+        spec = ENCODERS.get(_LEGACY_PRESS_ENC.get(opts.enc, "libx264")) or ENCODERS["libx264"]
     return spec
 
 
-def maruko_encoder_args(opts: ConvertOptions) -> Tuple[List[str], str]:
-    """小丸模式视频编码参数(恒定质量 CRF / CQ / global_quality)。"""
-    spec = maruko_spec(opts)
+def press_encoder_args(opts: ConvertOptions) -> Tuple[List[str], str]:
+    """压制模式视频编码参数(恒定质量 CRF / CQ / global_quality)。"""
+    spec = press_spec(opts)
     return _quality_args(spec, opts.crf, opts.speed), spec.qname or spec.label
 
 
-def _convert_maruko(src: str, opts: ConvertOptions, dst_path: Path,
+def _convert_press(src: str, opts: ConvertOptions, dst_path: Path,
                     streams: List[dict], duration: float,
                     audio_idx: Optional[int], audio_mode: str,
                     log: Callable[[str], None],
                     progress: Callable[[Optional[float], Optional[dict]], None],
                     cancel_event) -> None:
-    """小丸压制模式:CRF/CQ 恒定质量压制,MKV 封装,软字幕优先。"""
-    spec = maruko_spec(opts)
-    enc_args, enc_name = maruko_encoder_args(opts)
+    """压制模式:CRF/CQ 恒定质量压制,MKV 封装,软字幕优先。"""
+    spec = press_spec(opts)
+    enc_args, enc_name = press_encoder_args(opts)
     log("  视频:%s %s" % (enc_name, quality_note(spec, opts.crf, opts.speed)))
 
     clip_start, clip_dur = demo_window(opts, duration)
@@ -776,7 +777,7 @@ def _convert_maruko(src: str, opts: ConvertOptions, dst_path: Path,
         audio_args = ["-map", "0:%d" % audio_idx, "-c:a", "aac",
                       "-b:a", "%dk" % opts.aac_kbps, "-ac", "2"]
 
-    tmp_dir = tempfile.mkdtemp(prefix="maruko_")
+    tmp_dir = tempfile.mkdtemp(prefix="press_")
     try:
         ass_name = None
         demo_sub_path = None
@@ -978,15 +979,15 @@ def convert_file(src: str, opts: ConvertOptions,
     audio_idx, audio_mode = pick_audio_track(streams)
     if audio_idx is None:
         log("  音频:未找到音轨,输出将无声")
-    elif opts.mode == MODE_MARUKO:
-        pass  # 小丸模式里按 sub/audio 选项自行记录
+    elif opts.mode == MODE_PRESS:
+        pass  # 压制模式里按 sub/audio 选项自行记录
     elif audio_mode == "copy":
         log("  音频:AAC 立体声,直接复制")
     else:
         log("  音频:转码为 AAC 192k 立体声")
 
-    if opts.mode == MODE_MARUKO:
-        _convert_maruko(str(src_path), opts, dst_path, streams, duration,
+    if opts.mode == MODE_PRESS:
+        _convert_press(str(src_path), opts, dst_path, streams, duration,
                         audio_idx, audio_mode, log, progress, cancel_event)
         progress(1.0, None)
         return str(dst_path)
@@ -1146,24 +1147,24 @@ def style_desc(s: SubStyle) -> str:
     return "、".join(parts)
 
 
-MARUKO_FLAG_EXPLAIN = [
+PRESS_FLAG_EXPLAIN = [
     ("-map 0:V:0", "取第一条视频轨(大写 V:排除 MKV 封面等附加图片流)"),
-    ("-crf <数值>", "恒定质量压制:数值越小画质越高、体积越大。18≈接近无损观感;23≈通用;小丸工具箱同款思路"),
+    ("-crf <数值>", "恒定质量压制:数值越小画质越高、体积越大。18≈接近无损观感;23≈通用;收藏压制常用 18~23"),
     ("-preset <速度>", "编码速度与压缩比权衡:slow 压得更小但更慢,medium 折中"),
     ("-pix_fmt yuv420p10le", "10bit 高位深:渐变更平滑、暗部不易色带,同画质体积更小;老设备可能不兼容(8bit 则为 yuv420p)"),
-    ("-map 0:<字幕轨号> -c:s copy -disposition:s default", "软字幕:字幕轨原样封装进 MKV 并设为默认轨,播放时可开关,体积几乎不增加(小丸思路:能封装不烧录)"),
+    ("-map 0:<字幕轨号> -c:s copy -disposition:s default", "软字幕:字幕轨原样封装进 MKV 并设为默认轨,播放时可开关,体积几乎不增加(收藏取向:能封装就不烧录)"),
     ("-c:a copy", "音频原样复制零损失;选压制则为 -c:a aac -b:a 192k -ac 2"),
     ("-map_metadata 0", "保留标题等元数据与章节"),
 ]
 
 
-def _maruko_rows(opts: ConvertOptions) -> List[Tuple[str, str]]:
+def _press_rows(opts: ConvertOptions) -> List[Tuple[str, str]]:
     rows: List[Tuple[str, str]] = []
     out_name = "视频名%s.mkv" % opts.suffix_m
-    spec = maruko_spec(opts)
-    enc_args, enc_name = maruko_encoder_args(opts)
+    spec = press_spec(opts)
+    enc_args, enc_name = press_encoder_args(opts)
 
-    rows.append(("h1", "「小丸压制模式」将执行以下流程"))
+    rows.append(("h1", "「压制模式」将执行以下流程"))
     rows.append(("exp", "目标:原分辨率(可选压到 1080p)恒定质量压制,MKV 封装,软字幕优先;"
                         "追求「体积小、画质好、可收藏」。注意:这不是老电视兼容取向,电视盒子多数放不了 MKV 软字幕。"))
     if opts.out_dir:
@@ -1203,7 +1204,7 @@ def _maruko_rows(opts: ConvertOptions) -> List[Tuple[str, str]]:
     rows.append(("gap", ""))
 
     rows.append(("h1", "关键参数解释"))
-    for flag, d in MARUKO_FLAG_EXPLAIN:
+    for flag, d in PRESS_FLAG_EXPLAIN:
         rows.append(("exp", "  %s   %s" % (flag, d)))
     rows.append(("exp", "  编码器:%s(%s,%s);输出 MKV 容器(保留章节/多轨,不需要 faststart)"
                  % (enc_name, "硬件编码" if spec.hw else "软件编码",
@@ -1217,8 +1218,8 @@ def preview_plan(opts: ConvertOptions, enc_note: Optional[str] = None) -> List[T
     """生成预设将执行的命令与逐项解释。返回 (类型, 文本) 列表:
     类型: h1=小标题 / cmd=命令 / exp=解释 / gap=空行
     """
-    if opts.mode == MODE_MARUKO:
-        return _maruko_rows(opts)
+    if opts.mode == MODE_PRESS:
+        return _press_rows(opts)
 
     rows: List[Tuple[str, str]] = []
     out_name = "视频名%s.mp4" % opts.suffix
@@ -1301,25 +1302,25 @@ def main(argv: List[str]) -> int:
         except Exception:
             pass
     import argparse
-    ap = argparse.ArgumentParser(description="老电视兼容 / 小丸压制 双模式视频转换(核心模块)")
+    ap = argparse.ArgumentParser(description="老电视兼容 / 压制 双模式视频转换(核心模块)")
     ap.add_argument("inputs", nargs="+", help="视频文件或目录")
-    ap.add_argument("--mode", default=MODE_TV, choices=[MODE_TV, MODE_MARUKO], help="转换模式")
+    ap.add_argument("--mode", default=MODE_TV, choices=[MODE_TV, MODE_PRESS], help="转换模式")
     ap.add_argument("--style", default=DEFAULT_STYLE_KEY, help="[老电视] 字幕样式: %s" % " | ".join(SUB_STYLES))
     ap.add_argument("--bitrate", type=int, default=0, help="[老电视] 视频码率 kbps,0=保持原始码率(默认)")
     ap.add_argument("--fps", default="", help="输出帧率(如 25 / 24000/1001),空=保持原始帧率(默认)")
     ap.add_argument("--suffix", default=".1080p.老电视", help="[老电视] 输出文件名后缀")
     ap.add_argument("--no-sub", action="store_true", help="[老电视] 不烧录字幕")
-    ap.add_argument("--enc", default="x264", choices=["x264", "x26410", "x265"], help="[小丸] 编码器(旧参数,video-encoder=auto 时生效)")
+    ap.add_argument("--enc", default="x264", choices=["x264", "x26410", "x265"], help="[压制] 编码器(旧参数,video-encoder=auto 时生效)")
     ap.add_argument("--video-encoder", default="auto",
                     help="视频编码器 id:auto 或 %s" % " | ".join(ENCODER_ORDER))
     ap.add_argument("--out-dir", default="", help="输出目录(默认与原视频同目录)")
-    ap.add_argument("--crf", type=int, default=18, help="[小丸] CRF 质量值(越小画质越高),默认 18")
-    ap.add_argument("--speed", default="medium", choices=SPEED_PRESETS, help="[小丸] 编码速度档")
-    ap.add_argument("--limit-1080p", action="store_true", help="[小丸] 压到 1080p 信箱(默认保持原分辨率)")
-    ap.add_argument("--sub-mode", default="soft", choices=["soft", "burn", "none"], help="[小丸] 字幕处理:软字幕封装/烧录/不处理")
-    ap.add_argument("--mk-audio", default="copy", choices=["copy", "aac"], help="[小丸] 音频:复制或压制成 AAC")
-    ap.add_argument("--aac-kbps", type=int, default=192, help="[小丸] AAC 码率")
-    ap.add_argument("--suffix-m", default=".小丸压制", help="[小丸] 输出文件名后缀")
+    ap.add_argument("--crf", type=int, default=18, help="[压制] CRF 质量值(越小画质越高),默认 18")
+    ap.add_argument("--speed", default="medium", choices=SPEED_PRESETS, help="[压制] 编码速度档")
+    ap.add_argument("--limit-1080p", action="store_true", help="[压制] 压到 1080p 信箱(默认保持原分辨率)")
+    ap.add_argument("--sub-mode", default="soft", choices=["soft", "burn", "none"], help="[压制] 字幕处理:软字幕封装/烧录/不处理")
+    ap.add_argument("--mk-audio", default="copy", choices=["copy", "aac"], help="[压制] 音频:复制或压制成 AAC")
+    ap.add_argument("--aac-kbps", type=int, default=192, help="[压制] AAC 码率")
+    ap.add_argument("--suffix-m", default=".压制", help="[压制] 输出文件名后缀")
     ap.add_argument("--overwrite", action="store_true", help="覆盖已存在的输出")
     ap.add_argument("--ffmpeg-dir", default="", help="ffmpeg 所在目录(默认自动探测)")
     args = ap.parse_args(argv)

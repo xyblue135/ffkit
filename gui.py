@@ -29,7 +29,7 @@ import customtkinter as ctk
 import converter
 from converter import (
     DEFAULT_STYLE_KEY,
-    MODE_MARUKO,
+    MODE_PRESS,
     MODE_TV,
     SPEED_PRESETS,
     SUB_STYLES,
@@ -189,7 +189,7 @@ class App(ctk.CTk):
             if f:
                 self.var_ffdir.set(str(Path(f).parent))
         self.var_mode = tk.StringVar(value=s.get("mode", MODE_TV))
-        if self.var_mode.get() not in (MODE_TV, MODE_MARUKO):
+        if self.var_mode.get() not in (MODE_TV, MODE_PRESS):
             self.var_mode.set(MODE_TV)
         self.var_style = tk.StringVar(value=s.get("style", DEFAULT_STYLE_KEY))
         if self.var_style.get() not in SUB_STYLES:
@@ -348,7 +348,7 @@ class App(ctk.CTk):
         seg = ctk.CTkFrame(bar, fg_color=T["field"], corner_radius=8)
         seg.pack(side="left", padx=(28, 0))
         self.mode_btns = {}
-        for label, key in (("老电视兼容", MODE_TV), ("小丸压制", MODE_MARUKO)):
+        for label, key in (("老电视兼容", MODE_TV), ("压制", MODE_PRESS)):
             b = ctk.CTkButton(seg, text=label, width=92, height=28, corner_radius=6, font=UI_FONT,
                               fg_color="transparent", hover_color=T["hover"], text_color=T["muted"],
                               command=lambda k=key: self.var_mode.set(k))
@@ -500,7 +500,7 @@ class App(ctk.CTk):
         ctk.CTkLabel(self.tv_video_ctl, text="输出 1920×1080", font=SMALL_FONT,
                      text_color=T["faint"]).pack(side="left", padx=(14, 0))
 
-        # 小丸模式:CRF + 速度 + 保持原分辨率
+        # 压制模式:CRF + 速度 + 保持原分辨率
         self.mk_video_ctl = ctk.CTkFrame(row, fg_color="transparent")
         ctk.CTkLabel(self.mk_video_ctl, text="CRF", font=SMALL_FONT, text_color=T["muted"]).pack(side="left", padx=(18, 6))
         self.ent_crf = self._entry(self.mk_video_ctl, self.var_crf, width=52)
@@ -553,7 +553,7 @@ class App(ctk.CTk):
         ctk.CTkLabel(self.tv_sub_ctl, text="样式", font=SMALL_FONT, text_color=T["muted"]).pack(side="left", padx=(18, 6))
         self.opt_style_tv = self._optmenu(self.tv_sub_ctl, list(SUB_STYLES), self.var_style, width=236)
         self.opt_style_tv.pack(side="left")
-        # 小丸模式
+        # 压制模式
         self.mk_sub_ctl = ctk.CTkFrame(row, fg_color="transparent")
         ctk.CTkLabel(self.mk_sub_ctl, text="处理方式", font=SMALL_FONT, text_color=T["muted"]).pack(side="left", padx=(0, 6))
         self.opt_submode = self._optmenu(self.mk_sub_ctl, [d for d, _ in SUB_MODE_CHOICES], self.var_sub_mode, width=168)
@@ -848,7 +848,7 @@ class App(ctk.CTk):
                     text = "自动:当前未检测到可用的 NVIDIA 硬编,使用 x264 软编(所有设备可播,速度取决于 CPU)。"
             else:
                 self.enc_name = "x264 8bit"
-                text = "自动:小丸模式默认用 x264 8bit(CRF 恒定质量),兼容性最好、最稳。"
+                text = "自动:压制模式默认用 x264 8bit(CRF 恒定质量),兼容性最好、最稳。"
             self.lbl_enc_desc.configure(text=text, text_color=T["muted"])
             return
         spec = converter.encoder_spec(eid)
@@ -923,7 +923,7 @@ class App(ctk.CTk):
         """按当前模式切换:分段按钮样式 + 各页签里 tv/mk 控件的显隐 + 编码器可选列表。"""
         T = self.T
         mode = self.var_mode.get()
-        maruko = mode == MODE_MARUKO
+        in_press = mode == MODE_PRESS
         for key, btn in self.mode_btns.items():
             sel = (key == mode)
             btn.configure(fg_color=T["card"] if sel else "transparent",
@@ -933,7 +933,7 @@ class App(ctk.CTk):
         def swap(tv_w, mk_w, pack_kw):
             tv_w.pack_forget()
             mk_w.pack_forget()
-            (mk_w if maruko else tv_w).pack(**pack_kw)
+            (mk_w if in_press else tv_w).pack(**pack_kw)
 
         swap(self.tv_video_ctl, self.mk_video_ctl, {"side": "left"})
         swap(self.tv_sub_ctl, self.mk_sub_ctl, {"side": "left"})
@@ -948,7 +948,7 @@ class App(ctk.CTk):
         key = self.var_style.get()
         s = SUB_STYLES.get(key, SUB_STYLES[DEFAULT_STYLE_KEY])
         style_txt = "样式「%s」:字体 %s。%s" % (key, style_desc(s), "")
-        if self.var_mode.get() == MODE_MARUKO and self._submode_map.get(self.var_sub_mode.get()) != "burn":
+        if self.var_mode.get() == MODE_PRESS and self._submode_map.get(self.var_sub_mode.get()) != "burn":
             style_txt += " (当前未选「烧录进画面」,样式不生效)"
         self.lbl_style_desc.configure(text=style_txt.strip())
         aud = self._audio_map.get(self.var_audio.get(), "copy")
@@ -963,7 +963,7 @@ class App(ctk.CTk):
             self.lbl_fps_hint.configure(text="统一按 %s fps 重采样(丢帧/补帧),音频不变" % self.var_fps.get())
         else:
             self.lbl_fps_hint.configure(text="保持原始帧率:不做帧率转换")
-        if self.var_mode.get() == MODE_MARUKO:
+        if self.var_mode.get() == MODE_PRESS:
             burn = self._submode_map.get(self.var_sub_mode.get()) == "burn"
             self.opt_style_mk.configure(state="normal" if burn else "disabled")
 
@@ -1399,7 +1399,7 @@ class App(ctk.CTk):
                 self.env_panel.grid()
             return None
         opts = self._current_opts()
-        if opts.mode == MODE_MARUKO:
+        if opts.mode == MODE_PRESS:
             try:
                 q = int(self.var_crf.get().strip())
                 if not 0 <= q <= 51:
@@ -1745,7 +1745,7 @@ class App(ctk.CTk):
         self.bind("<Escape>", lambda e: self._cancel())
         self.bind("<Delete>", self._on_delete_key)
         self.bind("<Control-Key-1>", lambda e: self.var_mode.set(MODE_TV))
-        self.bind("<Control-Key-2>", lambda e: self.var_mode.set(MODE_MARUKO))
+        self.bind("<Control-Key-2>", lambda e: self.var_mode.set(MODE_PRESS))
 
     def _on_delete_key(self, event=None):
         w = self.focus_get()
